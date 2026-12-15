@@ -7,12 +7,17 @@ A high-performance C++ backend designed for serving video content with professio
 
 ## 🚀 Key Features
 
-- **🔥 Zero-Copy Streaming:** Uses Linux `sendfile` for high-performance, low-CPU file transfers.
-- **🔹 Cross-Platform:** Native Win32 support for local development, Linux/POSIX for Docker/Production.
+- **🔥 Zero-Copy Streaming:** Uses non-blocking Linux `sendfile` for high-performance, low-CPU file transfers.
+- **⚡ Epoll Event Loop:** Non-blocking sockets, one epoll loop per worker (`SO_REUSEPORT`), so slow clients never block other connections.
+- **🔁 HTTP/1.1 Keep-Alive & Pipelining:** Reuses connections across segment/range requests; requests are read until complete headers arrive.
+- **💾 HTTP Caching:** `ETag`, `Last-Modified`, `Cache-Control`, `If-None-Match` / `If-Modified-Since` (304) and `If-Range` for CDN/browser caching.
 - **🧭 Smart Routing:** Automatically maps the root domain to your video library.
-- **📂 Dynamic Discovery:** Recursively scans your `video/` folder for episodes and cover art.
+- **📂 Cached Library Index:** HTML directory/player pages are cached briefly instead of re-walking the disk on every request.
 - **📁 Extended Format Support:** Handles `.mp4`, `.mkv`, `.webp`, `.jfif`, `.avif`, and more.
-- **📏 Byte-Range Support:** Enables instant seeking and scrubbing in the browser.
+- **📏 Byte-Range Support:** Enables instant seeking and scrubbing in the browser (suffix ranges and end clamping supported).
+- **🔧 Configurable:** `PORT` (default `9000`) and `WORKERS` (default = CPU count, capped at 16) environment variables.
+
+> Runtime requirements: Linux (uses `epoll`, `sendfile`, `accept4`). Windows/macOS are no longer supported by the network layer.
 
 ---
 
@@ -46,8 +51,14 @@ The server is optimized to run inside Docker (Linux) to take advantage of `sendf
    ```
 3. Open: `http://localhost:9000/`
 
-### 💻 Local Development (Windows)
-The server includes a Win32 fallback mode. You can compile it locally using CMake and it will use the `read/send` buffer mode for streaming.
+### 💻 Local Development (Linux)
+Build with CMake and run the `server` binary from a directory that contains your `video/` folder (the server looks for `./video`, `../video`, ... relative to the working directory).
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+PORT=9000 WORKERS=4 ./build/apps/server/server
+```
 
 ---
 

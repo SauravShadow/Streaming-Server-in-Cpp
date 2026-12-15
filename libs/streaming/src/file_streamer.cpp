@@ -1,97 +1,89 @@
 #include "streaming/file_streamer.h"
+
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
-
-#ifdef _WIN32
-#include <io.h>
-#include <winsock2.h>
-#define read _read
-#define open _open
-#define close _close
-#define lseek _lseek
-#define off_t long
-#else
 #include <sys/socket.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <sys/uio.h>
-#elif defined(__linux__)
+
+#if defined(__linux__)
 #include <sys/sendfile.h>
-#endif
 #endif
 
 namespace streaming {
 
+ssize_t FileStreamer::sendChunk(int client_fd, int file_fd, off_t &offset,
+                                size_t &remaining) {
+#if defined(__linux__)
+  while (true) {
+    ssize_t n = sendfile(client_fd, file_fd, &offset, remaining);
+    if (n > 0) {
+      remaining -= static_cast<size_t>(n);
+      return n;
+    }
+    if (n == 0)
+      return -1;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    return -1;
+  }
+#else
+  // Portable fallback: read then send. Only used on non-Linux builds.
+  char buffer[65536];
+  size_t to_read = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+  while (true) {
+    ssize_t r = pread(file_fd, buffer, to_read, offset);
+    if (r < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (r == 0)
+      return -1;
+    ssize_t sent = send(client_fd, buffer, static_cast<size_t>(r), 0);
+    if (sent < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+        return 0;
+      return -1;
+    }
+    offset += sent;
+    remaining -= static_cast<size_t>(sent);
+    return sent;
+  }
+#endif
+}
+
 bool FileStreamer::stream(int client_fd, const std::string &file_path,
                           size_t start, size_t end) {
-
-  int open_flags = O_RDONLY;
-#ifdef _WIN32
-  open_flags |= O_BINARY;
-#endif
-
-  int fd = open(file_path.c_str(), open_flags);
+  int fd = open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0)
     return false;
 
-  off_t offset = start;
-  off_t bytes_remaining = end - start + 1;
+  off_t offset = static_cast<off_t>(start);
+  size_t remaining = end - start + 1;
   bool success = true;
 
-#if defined(__linux__)
-  // 🔥 Optimized (Final): sendfile() -> zero-copy
-  while (bytes_remaining > 0) {
-    ssize_t sent = sendfile(client_fd, fd, &offset, bytes_remaining);
-    if (sent <= 0) {
-      if (errno != EPIPE && errno != ENOTCONN && errno != ECONNRESET) {
-        perror("sendfile failed");
-      }
+  while (remaining > 0) {
+    ssize_t n = sendChunk(client_fd, fd, offset, remaining);
+    if (n > 0)
+      continue;
+    if (n == 0) {
+      // Blocking socket should not return EAGAIN, treat as failure.
       success = false;
       break;
     }
-    bytes_remaining -= sent;
-  }
-#elif defined(__APPLE__)
-  // 🔥 Optimized (Final): sendfile() for macOS
-  off_t bytes_to_send = bytes_remaining;
-  int result = sendfile(fd, client_fd, offset, &bytes_to_send, nullptr, 0);
-  if (result == -1) {
-    if (errno != EPIPE && errno != ENOTCONN && errno != ECONNRESET) {
+    if (errno != EPIPE && errno != ENOTCONN && errno != ECONNRESET)
       perror("sendfile failed");
-    }
     success = false;
+    break;
   }
-  bytes_remaining -= bytes_to_send;
-#else
-  // 🔹 Basic (Initial): read() -> send()
-  // Works on Windows and provides a robust fallback
-  if (lseek(fd, start, SEEK_SET) == -1) {
-    close(fd);
-    return false;
-  }
-
-  char buffer[4096 * 8]; // 32KB buffer for efficiency
-  while (bytes_remaining > 0) {
-    size_t to_read = (bytes_remaining > (off_t)sizeof(buffer)) ? sizeof(buffer) : (size_t)bytes_remaining;
-    int bytes_read = read(fd, buffer, (unsigned int)to_read);
-    
-    if (bytes_read <= 0) {
-      success = false;
-      break;
-    }
-
-    int bytes_sent = send(client_fd, buffer, bytes_read, 0);
-    if (bytes_sent <= 0) {
-      success = false;
-      break;
-    }
-    bytes_remaining -= bytes_sent;
-  }
-#endif
 
   close(fd);
-  return success && bytes_remaining == 0;
+  return success;
 }
 
 } // namespace streaming
