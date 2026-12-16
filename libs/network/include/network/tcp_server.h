@@ -1,25 +1,31 @@
 #pragma once
 
-#include "core/thread_pool.h"
 #include <functional>
-#include <memory>
+
+#include "http/http_request.h"
+#include "http/http_response.h"
 
 namespace Network {
+
 class TcpServer {
 public:
-  using ConnectionHandler = std::function<void(int client_fd)>;
+  using RequestHandler =
+      std::function<http::HttpResponse(const http::HttpRequest &)>;
 
   TcpServer(int port, int thread_count);
+  ~TcpServer();
 
-  void start(); // start listening loop
-  void setConnectionHandler(ConnectionHandler handler);
+  TcpServer(const TcpServer &) = delete;
+  TcpServer &operator=(const TcpServer &) = delete;
+
+  // Starts listening and blocks forever (spawns thread_count epoll workers).
+  void start();
+  void setRequestHandler(RequestHandler handler);
 
 private:
   int port_;
-  int server_fd_;
-
-  ConnectionHandler handler_;
-  std::unique_ptr<core::ThreadPool> thread_pool_;
-  void setupSocket();
+  int thread_count_;
+  RequestHandler handler_;
 };
+
 } // namespace Network

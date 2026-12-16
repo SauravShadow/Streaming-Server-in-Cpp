@@ -1,12 +1,13 @@
 #pragma once
 
 #include "http/http_request.h"
+#include "http/http_response.h"
 
 namespace streaming {
 
 class VideoHandler {
 public:
-  static void handle(int client_fd, const http::HttpRequest &req);
+  static http::HttpResponse handle(const http::HttpRequest &req);
 };
 
 } // namespace streaming

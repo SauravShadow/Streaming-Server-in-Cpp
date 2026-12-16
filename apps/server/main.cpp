@@ -1,59 +1,92 @@
 #include "http/http_parser.h"
+#include "http/http_response.h"
 #include "network/tcp_server.h"
 #include "streaming/video_handler.h"
+
+#include <cstdlib>
 #include <cstring>
-#include <iostream>
+#include <ctime>
 #include <signal.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <string>
+#include <thread>
 
-#define BUFFER_SIZE 4096
+namespace {
 
-void handleClient(int client_fd) {
-  char buffer[BUFFER_SIZE] = {0};
-  int bytes_read = read(client_fd, buffer, sizeof(buffer));
-
-  if (bytes_read <= 0)
-    return;
-
-  std::string raw_request(buffer, bytes_read);
-
-  http::HttpRequest req = http::HttpParser::parse(raw_request);
-
-  std::cout << "Method: " << req.method << std::endl;
-  std::cout << "Path: " << req.path << std::endl;
-
-  if (req.headers.count("Host")) {
-    std::cout << "Host: " << req.headers["Host"] << std::endl;
-  }
-
-  // ROUTE FIRST
-  // Map root "/" to the video library by default
-  if (req.path == "/") {
-    req.path = "/video/";
-  }
-
-  if (req.path.find("/video/") == 0 || req.path.find("/watch/") == 0) {
-    streaming::VideoHandler::handle(client_fd, req);
-    return;
-  }
-
-  // DEFAULT RESPONSE
-  const char *response = "HTTP/1.1 200 OK\r\n"
-                         "Content-Type: text/plain\r\n"
-                         "Content-Length: 13\r\n"
-                         "\r\n"
-                         "Hello, World!";
-
-  send(client_fd, response, strlen(response), 0);
+http::HttpResponse plainTextResponse(const std::string &status,
+                                     const std::string &body,
+                                     const http::HttpRequest &req,
+                                     bool keep_alive) {
+  http::HttpResponse resp;
+  resp.keep_alive = keep_alive;
+  resp.head.reserve(192);
+  resp.head += "HTTP/1.1 " + status + "\r\n";
+  resp.head += "Content-Type: text/plain\r\n";
+  resp.head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  resp.head += "Date: " + http::httpDate(std::time(nullptr)) + "\r\n";
+  resp.head += std::string("Connection: ") +
+               (keep_alive ? "keep-alive" : "close") + "\r\n";
+  resp.head += "\r\n";
+  if (req.method != "HEAD")
+    resp.body = body;
+  return resp;
 }
+
+http::HttpResponse handleRequest(const http::HttpRequest &req) {
+  const bool keep_alive = http::wantKeepAlive(req);
+
+  if (req.method != "GET" && req.method != "HEAD") {
+    http::HttpResponse resp;
+    resp.keep_alive = keep_alive;
+    resp.head = "HTTP/1.1 405 Method Not Allowed\r\n"
+                "Allow: GET, HEAD\r\n"
+                "Content-Length: 0\r\n"
+                "Date: " +
+                http::httpDate(std::time(nullptr)) +
+                "\r\nConnection: " +
+                std::string(keep_alive ? "keep-alive" : "close") + "\r\n\r\n";
+    return resp;
+  }
+
+  std::string path = req.path;
+  // Map root "/" to the video library by default.
+  if (path == "/")
+    path = "/video/";
+
+  if (path.rfind("/video/", 0) == 0 || path == "/video" ||
+      path.rfind("/watch/", 0) == 0) {
+    http::HttpRequest routed = req;
+    routed.path = path;
+    return streaming::VideoHandler::handle(routed);
+  }
+
+  return plainTextResponse("200 OK", "Hello, World!", req, keep_alive);
+}
+
+} // namespace
 
 int main() {
   signal(SIGPIPE, SIG_IGN);
 
-  Network::TcpServer server(9000, 4); // 4 worker threads
+  int port = 9000;
+  if (const char *p = std::getenv("PORT")) {
+    int value = std::atoi(p);
+    if (value > 0 && value < 65536)
+      port = value;
+  }
 
-  server.setConnectionHandler(handleClient);
+  unsigned workers = std::thread::hardware_concurrency();
+  if (workers == 0)
+    workers = 4;
+  if (workers > 16)
+    workers = 16;
+  if (const char *w = std::getenv("WORKERS")) {
+    int value = std::atoi(w);
+    if (value > 0 && value <= 64)
+      workers = static_cast<unsigned>(value);
+  }
+
+  Network::TcpServer server(port, static_cast<int>(workers));
+  server.setRequestHandler(handleRequest);
   server.start();
 
   return 0;

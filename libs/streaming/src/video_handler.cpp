@@ -2,15 +2,24 @@
 #include "streaming/file_streamer.h"
 #include "streaming/range_parser.h"
 
-#include <cctype>
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,17 +27,31 @@ namespace streaming {
 
 namespace {
 
+int hexValue(char ch) {
+  if (ch >= '0' && ch <= '9')
+    return ch - '0';
+  if (ch >= 'a' && ch <= 'f')
+    return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F')
+    return ch - 'A' + 10;
+  return -1;
+}
+
 std::string decodeUrlPath(const std::string &path) {
   std::string decoded;
   decoded.reserve(path.size());
 
   for (size_t i = 0; i < path.size(); ++i) {
-    if (path[i] == '%' && i + 2 < path.size() && std::isxdigit(path[i + 1]) &&
-        std::isxdigit(path[i + 2])) {
-      std::string hex = path.substr(i + 1, 2);
-      decoded.push_back(static_cast<char>(std::stoi(hex, nullptr, 16)));
-      i += 2;
-    } else if (path[i] == '+') {
+    if (path[i] == '%' && i + 2 < path.size()) {
+      int hi = hexValue(path[i + 1]);
+      int lo = hexValue(path[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        decoded.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    if (path[i] == '+') {
       decoded.push_back(' ');
     } else {
       decoded.push_back(path[i]);
@@ -39,19 +62,22 @@ std::string decodeUrlPath(const std::string &path) {
 }
 
 std::string encodeUrlPath(const std::string &path) {
-  std::ostringstream encoded;
+  static const char digits[] = "0123456789ABCDEF";
+  std::string encoded;
+  encoded.reserve(path.size() + 8);
 
   for (unsigned char ch : path) {
     if (std::isalnum(ch) || ch == '/' || ch == '-' || ch == '_' || ch == '.' ||
         ch == '~') {
-      encoded << ch;
+      encoded.push_back(static_cast<char>(ch));
     } else {
-      const char *digits = "0123456789ABCDEF";
-      encoded << '%' << digits[ch >> 4] << digits[ch & 15];
+      encoded.push_back('%');
+      encoded.push_back(digits[ch >> 4]);
+      encoded.push_back(digits[ch & 15]);
     }
   }
 
-  return encoded.str();
+  return encoded;
 }
 
 std::string escapeHtml(const std::string &text) {
@@ -110,38 +136,38 @@ std::string getContentType(const std::string &file_path) {
   return "application/octet-stream";
 }
 
-bool sendAll(int client_fd, const std::string &data) {
-  size_t total_sent = 0;
-
-  while (total_sent < data.size()) {
-    ssize_t sent =
-        send(client_fd, data.data() + total_sent, data.size() - total_sent, 0);
-    if (sent <= 0)
-      return false;
-
-    total_sent += sent;
+bool hasParentTraversal(const std::string &path) {
+  size_t pos = 0;
+  while (pos <= path.size()) {
+    size_t slash = path.find('/', pos);
+    size_t end = (slash == std::string::npos) ? path.size() : slash;
+    if (end - pos == 2 && path[pos] == '.' && path[pos + 1] == '.')
+      return true;
+    if (slash == std::string::npos)
+      break;
+    pos = slash + 1;
   }
+  return false;
+}
 
-  return true;
+// Resolve the media root once instead of stat()ing four candidate paths on
+// every request.
+const std::string &mediaRootPrefix() {
+  static const std::string prefix = []() {
+    static const char *bases[] = {".", "..", "../..", "../../.."};
+    for (const char *base : bases) {
+      std::string candidate = std::string(base) + "/video";
+      struct stat st;
+      if (stat(candidate.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+        return std::string(base);
+    }
+    return std::string(".");
+  }();
+  return prefix;
 }
 
 std::string resolveVideoPath(const std::string &request_path) {
-  const std::vector<std::string> candidates = {
-      "." + request_path, ".." + request_path, "../.." + request_path,
-      "../../.." + request_path};
-
-  for (const std::string &candidate : candidates) {
-    struct stat st;
-    if (stat(candidate.c_str(), &st) == 0)
-      return candidate;
-  }
-
-  return "." + request_path;
-}
-
-bool isDirectory(const std::string &file_path) {
-  struct stat st;
-  return stat(file_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+  return mediaRootPrefix() + request_path;
 }
 
 bool isVideoFile(const std::filesystem::path &path) {
@@ -175,12 +201,16 @@ std::string displayTitle(const std::string &name) {
 }
 
 std::string getSeriesDescription(const std::filesystem::path &series_path) {
-  if (std::filesystem::is_directory(series_path)) {
-    for (const auto &entry : std::filesystem::directory_iterator(series_path)) {
+  std::error_code ec;
+  if (std::filesystem::is_directory(series_path, ec)) {
+    for (const auto &entry : std::filesystem::directory_iterator(
+             series_path,
+             std::filesystem::directory_options::skip_permission_denied, ec)) {
       if (entry.is_regular_file() && entry.path().extension() == ".txt") {
         std::ifstream ifs(entry.path());
         if (ifs.good()) {
-          std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+          std::string content((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
           if (!content.empty()) return content;
         }
       }
@@ -190,9 +220,12 @@ std::string getSeriesDescription(const std::filesystem::path &series_path) {
 }
 
 std::string findCoverForDirectory(const std::filesystem::path &dir_path) {
-  if (!std::filesystem::is_directory(dir_path))
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir_path, ec))
     return "";
-  for (const auto &entry : std::filesystem::directory_iterator(dir_path)) {
+  for (const auto &entry : std::filesystem::directory_iterator(
+           dir_path,
+           std::filesystem::directory_options::skip_permission_denied, ec)) {
     if (entry.is_regular_file() && isImageFile(entry.path())) {
       return entry.path().string();
     }
@@ -201,12 +234,23 @@ std::string findCoverForDirectory(const std::filesystem::path &dir_path) {
 }
 
 std::string findCoverForSeries(const std::filesystem::path &series_path) {
-  if (!std::filesystem::is_directory(series_path))
+  std::error_code ec;
+  if (!std::filesystem::is_directory(series_path, ec))
     return "";
+
+  // Prefer a cover living directly in the series directory (cheap); only fall
+  // back to a recursive scan when none is found.
+  for (const auto &entry : std::filesystem::directory_iterator(
+           series_path,
+           std::filesystem::directory_options::skip_permission_denied, ec)) {
+    if (entry.is_regular_file() && isImageFile(entry.path())) {
+      return entry.path().string();
+    }
+  }
 
   for (const auto &entry : std::filesystem::recursive_directory_iterator(
            series_path,
-           std::filesystem::directory_options::skip_permission_denied)) {
+           std::filesystem::directory_options::skip_permission_denied, ec)) {
     if (entry.is_regular_file() && isImageFile(entry.path())) {
       return entry.path().string();
     }
@@ -230,7 +274,7 @@ std::string makeAssetUrl(const std::string &request_path,
                          const std::filesystem::path &directory_path,
                          const std::filesystem::path &asset_path) {
   std::string relative_path =
-      std::filesystem::relative(asset_path, directory_path).string();
+      asset_path.lexically_relative(directory_path).string();
   return makeVideoUrl(request_path, relative_path);
 }
 
@@ -246,15 +290,155 @@ struct SeriesSection {
   std::string name;
   std::string cover_url;
   std::string description;
-  std::vector<std::filesystem::path> videos;
+  std::vector<std::string> videos;
 };
+
+// Small TTL cache for rendered pages/pages-with-directory-listings so that
+// repeated requests do not re-walk the filesystem.
+struct CachedPage {
+  std::shared_ptr<const std::string> body;
+  int64_t created_ms;
+};
+
+std::mutex page_cache_mutex;
+std::unordered_map<std::string, CachedPage> page_cache;
+constexpr int64_t kPageCacheTtlMs = 2000;
+constexpr size_t kPageCacheMaxEntries = 128;
+
+int64_t steadyNowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::shared_ptr<const std::string> getCachedPage(const std::string &key) {
+  std::lock_guard<std::mutex> lock(page_cache_mutex);
+  auto it = page_cache.find(key);
+  if (it == page_cache.end())
+    return nullptr;
+  if (steadyNowMs() - it->second.created_ms > kPageCacheTtlMs) {
+    page_cache.erase(it);
+    return nullptr;
+  }
+  return it->second.body;
+}
+
+void putCachedPage(const std::string &key,
+                   std::shared_ptr<const std::string> body) {
+  std::lock_guard<std::mutex> lock(page_cache_mutex);
+  int64_t now = steadyNowMs();
+  if (page_cache.size() >= kPageCacheMaxEntries) {
+    for (auto it = page_cache.begin(); it != page_cache.end();) {
+      if (now - it->second.created_ms > kPageCacheTtlMs)
+        it = page_cache.erase(it);
+      else
+        ++it;
+    }
+    if (page_cache.size() >= kPageCacheMaxEntries)
+      page_cache.clear();
+  }
+  page_cache[key] = CachedPage{std::move(body), now};
+}
+
+std::string connectionHeader(bool keep_alive) {
+  return std::string("Connection: ") +
+         (keep_alive ? "keep-alive" : "close") + "\r\n";
+}
+
+http::HttpResponse htmlResponse(const http::HttpRequest &req,
+                                const std::string &body, bool keep_alive) {
+  http::HttpResponse resp;
+  resp.keep_alive = keep_alive;
+  resp.head.reserve(256);
+  resp.head += "HTTP/1.1 200 OK\r\n";
+  resp.head += "Content-Type: text/html; charset=utf-8\r\n";
+  resp.head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  resp.head += "Cache-Control: no-cache\r\n";
+  resp.head += "Date: " + http::httpDate(std::time(nullptr)) + "\r\n";
+  resp.head += connectionHeader(keep_alive);
+  resp.head += "\r\n";
+  if (req.method != "HEAD")
+    resp.body = body;
+  return resp;
+}
+
+http::HttpResponse errorResponse(int status, const char *reason,
+                                 const std::string &extra_headers,
+                                 bool keep_alive) {
+  http::HttpResponse resp;
+  resp.keep_alive = keep_alive;
+  resp.head.reserve(256);
+  resp.head += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
+  resp.head += extra_headers;
+  resp.head += "Content-Length: 0\r\n";
+  resp.head += "Date: " + http::httpDate(std::time(nullptr)) + "\r\n";
+  resp.head += connectionHeader(keep_alive);
+  resp.head += "\r\n";
+  return resp;
+}
+
+std::string formatEtag(const struct stat &st) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "\"%llx-%llx\"",
+                static_cast<unsigned long long>(st.st_mtime),
+                static_cast<unsigned long long>(st.st_size));
+  return std::string(buf);
+}
+
+bool parseHttpDate(const std::string &value, time_t &out) {
+  struct tm tmv{};
+  if (strptime(value.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &tmv) == nullptr)
+    return false;
+  out = timegm(&tmv);
+  return true;
+}
+
+std::string_view trimView(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+    sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t'))
+    sv.remove_suffix(1);
+  return sv;
+}
+
+bool etagTokenMatches(std::string_view token, const std::string &etag,
+                      bool weak_compare) {
+  token = trimView(token);
+  if (token.empty())
+    return false;
+  if (token == "*")
+    return true;
+  const bool weak = token.size() >= 2 && token[0] == 'W' && token[1] == '/';
+  if (weak) {
+    if (!weak_compare)
+      return false; // weak ETags never strong-match (If-Range)
+    token.remove_prefix(2);
+  }
+  return token == etag;
+}
+
+bool etagListMatches(const std::string &header_value, const std::string &etag,
+                     bool weak_compare) {
+  std::string_view sv = header_value;
+  while (!sv.empty()) {
+    size_t comma = sv.find(',');
+    std::string_view token =
+        (comma == std::string_view::npos) ? sv : sv.substr(0, comma);
+    if (etagTokenMatches(token, etag, weak_compare))
+      return true;
+    if (comma == std::string_view::npos)
+      break;
+    sv.remove_prefix(comma + 1);
+  }
+  return false;
+}
 
 std::string buildPlayerPage(const http::HttpRequest &req, const std::string &video_path) {
   std::string video_url = video_path; // this is the direct URL to the video file, e.g. /video/Oregairu/01.mkv
   std::string encoded_video_url = encodeUrlPath(video_path);
   
   // Find next episode logic
-  std::string fs_path = resolveVideoPath(decodeUrlPath(video_path));
+  std::string fs_path = resolveVideoPath(video_path);
   std::string next_episode_url = "";
   
   if (!fs_path.empty()) {
@@ -292,7 +476,7 @@ std::string buildPlayerPage(const http::HttpRequest &req, const std::string &vid
        << R"(</style></head><body>)"
        << R"(<header class="topbar"><a href="/" class="brand">&larr; Back to Library</a></header>)"
        << R"(<div class="player-container"><video controls autoplay>)"
-       << R"(<source src="/)" << encoded_video_url << R"(" type="video/mp4"></video></div>)"
+       << R"(<source src=")" << encoded_video_url << R"(" type=")" << getContentType(fs_path) << R"("></video></div>)"
        << R"(<div class="bottom-bar"><div><div class="title">)" << escapeHtml(displayTitle(std::filesystem::path(fs_path).filename().string())) << R"(</div></div>)";
   
   if (!next_episode_url.empty()) {
@@ -309,29 +493,31 @@ std::string buildLibraryPage(const http::HttpRequest &req,
   
   bool is_root = (req.path == "/" || req.path == "/video" || req.path == "/video/");
 
-  std::vector<std::filesystem::path> video_paths;
+  struct VideoEntry {
+    std::string relative;
+    std::filesystem::path full_path;
+  };
+  std::vector<VideoEntry> videos;
+  const std::filesystem::path dir_path(directory_path);
 
   for (const auto &entry : std::filesystem::recursive_directory_iterator(
-           directory_path,
+           dir_path,
            std::filesystem::directory_options::skip_permission_denied)) {
     if (entry.is_regular_file() && isVideoFile(entry.path())) {
-      video_paths.push_back(entry.path());
+      std::string rel = entry.path().lexically_relative(dir_path).string();
+      videos.push_back(VideoEntry{std::move(rel), entry.path()});
     }
   }
 
-  std::sort(video_paths.begin(), video_paths.end(),
-            [directory_path](const std::filesystem::path &left,
-                             const std::filesystem::path &right) {
-              return std::filesystem::relative(left, directory_path).string() <
-                     std::filesystem::relative(right, directory_path).string();
+  std::sort(videos.begin(), videos.end(),
+            [](const VideoEntry &left, const VideoEntry &right) {
+              return left.relative < right.relative;
             });
 
   std::vector<SeriesSection> sections;
 
-  for (const auto &video_path : video_paths) {
-    std::filesystem::path relative_path =
-        std::filesystem::relative(video_path, directory_path);
-        
+  for (const auto &video : videos) {
+    std::filesystem::path relative_path(video.relative);
     std::string section_name;
     if (is_root) {
         section_name = getTopLevelFolder(relative_path);
@@ -352,19 +538,19 @@ std::string buildLibraryPage(const http::HttpRequest &req,
     if (existing == sections.end()) {
       SeriesSection section;
       section.name = section_name;
-      
-      std::filesystem::path series_dir = std::filesystem::path(directory_path) / section_name;
-      
+
+      std::filesystem::path series_dir = dir_path / section_name;
+
       std::filesystem::path cover_path = findCoverForSeries(series_dir);
       if (!cover_path.empty()) {
-         section.cover_url = makeAssetUrl(req.path, directory_path, cover_path);
+         section.cover_url = makeAssetUrl(req.path, dir_path, cover_path);
       }
-      
+
       section.description = getSeriesDescription(series_dir);
-      section.videos.push_back(relative_path);
-      sections.push_back(section);
+      section.videos.push_back(video.relative);
+      sections.push_back(std::move(section));
     } else {
-      existing->videos.push_back(relative_path);
+      existing->videos.push_back(video.relative);
     }
   }
 
@@ -442,12 +628,12 @@ std::string buildLibraryPage(const http::HttpRequest &req,
           for (const auto &relative_path : section.videos) {
               // Relative to directory_path, make absolute URL for player
               // Then encode.
-              std::string video_href = makeVideoUrl(req.path, relative_path.string());
+              std::string video_href = makeVideoUrl(req.path, relative_path);
               if (video_href.find("/video/") == 0) {
                  video_href = "/watch" + video_href;
               }
 
-              std::string label = relative_path.filename().string();
+              std::string label = std::filesystem::path(relative_path).filename().string();
               
               body << R"(<a class="episode" href=")" << video_href << R"(">)"
                    << escapeHtml(displayTitle(label)) << R"(</a>)";
@@ -506,127 +692,194 @@ graph TD
 </div></section><section class="panel wide"><h2>Internal Module Breakdown</h2><div class="grid" style="margin-top:0"><div style="border-right:1px solid var(--line);padding-right:20px"><h3>libs/network</h3><p>A wrapper around <code>socket()</code>, <code>bind()</code>, and <code>listen()</code>. It uses a non-blocking model to accept connections before handing them to workers.</p></div><div style="border-right:1px solid var(--line);padding-right:20px"><h3>libs/http</h3><p>A zero-allocation parser that extracts <code>Byte-Range</code> headers. Essential for allowing users to jump to any part of the video instantly.</p></div><div><h3>libs/streaming</h3><p>The heart of the project. It handles filesystem traversal and triggers <code>sendfile()</code> for true zero-copy performance.</p></div></div></section><section class="panel wide"><h2>Why C++ for Streaming?</h2><p>Serving video is I/O intensive. By using C++, we avoid the overhead of garbage collection and virtual machines. This server can saturated a 1Gbps link with less than 2% CPU usage by letting the kernel handle data movements directly.</p></section></main></body></html>)HTML";
 }
 
-void sendHtmlResponse(int client_fd, const http::HttpRequest &req,
-                      const std::string &body) {
-  std::string response =
-      "HTTP/1.1 200 OK\r\n"
-      "Content-Type: text/html; charset=utf-8\r\n"
-      "Content-Length: " +
-      std::to_string(body.size()) +
-      "\r\n"
-      "Connection: close\r\n"
-      "\r\n" +
-      (req.method == "HEAD" ? "" : body);
-
-  sendAll(client_fd, response);
-}
-
-void sendDirectoryListing(int client_fd, const http::HttpRequest &req,
-                          const std::string &directory_path) {
-  sendHtmlResponse(client_fd, req, buildLibraryPage(req, directory_path));
+const std::string &howItWorksPage() {
+  static const std::string page = buildHowItWorksPage();
+  return page;
 }
 
 } // namespace
 
-void VideoHandler::handle(int client_fd, const http::HttpRequest &req) {
+http::HttpResponse VideoHandler::handle(const http::HttpRequest &req) {
+  const bool keep_alive = http::wantKeepAlive(req);
+  const bool head_only = (req.method == "HEAD");
 
-  if (req.method != "GET" && req.method != "HEAD") {
-    const std::string method_not_allowed =
-        "HTTP/1.1 405 Method Not Allowed\r\n"
-        "Allow: GET, HEAD\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-    sendAll(client_fd, method_not_allowed);
-    return;
+  if (req.method != "GET" && !head_only) {
+    return errorResponse(405, "Method Not Allowed", "Allow: GET, HEAD\r\n",
+                         keep_alive);
   }
 
   std::string decoded_path = decodeUrlPath(req.path);
-  if (decoded_path.find("..") != std::string::npos) {
-    const std::string bad_request =
-        "HTTP/1.1 400 Bad Request\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-    sendAll(client_fd, bad_request);
-    return;
+  if (hasParentTraversal(decoded_path) ||
+      decoded_path.find('\0') != std::string::npos) {
+    return errorResponse(400, "Bad Request", "", false);
   }
 
   if (decoded_path == "/video/how-it-works" ||
       decoded_path == "/video/how-it-works/") {
-    sendHtmlResponse(client_fd, req, buildHowItWorksPage());
-    return;
+    return htmlResponse(req, howItWorksPage(), keep_alive);
   }
-  
-  if (decoded_path.find("/watch/") == 0) {
-    std::string internal_video_path = decoded_path.substr(7); // keep the leading slash, so it starts with /video/
-    sendHtmlResponse(client_fd, req, buildPlayerPage(req, internal_video_path));
-    return;
+
+  if (decoded_path.rfind("/watch/", 0) == 0) {
+    std::string internal_video_path = "/" + decoded_path.substr(7);
+    const std::string cache_key = "watch:" + req.path + "|" + req.method;
+    auto cached = getCachedPage(cache_key);
+    if (!cached) {
+      try {
+        auto html = std::make_shared<std::string>(
+            buildPlayerPage(req, internal_video_path));
+        putCachedPage(cache_key, html);
+        cached = std::move(html);
+      } catch (const std::exception &) {
+        return errorResponse(500, "Internal Server Error", "", keep_alive);
+      }
+    }
+    return htmlResponse(req, *cached, keep_alive);
   }
 
   std::string file_path = resolveVideoPath(decoded_path);
 
   struct stat st;
   if (stat(file_path.c_str(), &st) < 0) {
-    const std::string not_found =
-        "HTTP/1.1 404 Not Found\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-    sendAll(client_fd, not_found);
-    return;
+    return errorResponse(404, "Not Found", "", keep_alive);
   }
 
-  if (isDirectory(file_path)) {
-    sendDirectoryListing(client_fd, req, file_path);
-    return;
+  if (S_ISDIR(st.st_mode)) {
+    const std::string cache_key =
+        "dir:" + file_path + "|" + req.path + "|" + req.method;
+    auto cached = getCachedPage(cache_key);
+    if (!cached) {
+      try {
+        auto html = std::make_shared<std::string>(
+            buildLibraryPage(req, file_path));
+        putCachedPage(cache_key, html);
+        cached = std::move(html);
+      } catch (const std::exception &) {
+        return errorResponse(500, "Internal Server Error", "", keep_alive);
+      }
+    }
+    return htmlResponse(req, *cached, keep_alive);
   }
 
-  size_t file_size = st.st_size;
+  int fd = open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return errorResponse(404, "Not Found", "", keep_alive);
+  }
+  struct stat fst;
+  if (fstat(fd, &fst) < 0 || !S_ISREG(fst.st_mode)) {
+    ::close(fd);
+    return errorResponse(404, "Not Found", "", keep_alive);
+  }
+  st = fst;
+
+#ifdef POSIX_FADV_SEQUENTIAL
+  if (st.st_size > 1024 * 1024)
+    posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+
+  const size_t file_size = static_cast<size_t>(st.st_size);
+  const std::string etag = formatEtag(st);
+  const std::string last_modified = http::httpDate(st.st_mtime);
+
+  // Conditional GET / HEAD: If-None-Match takes precedence.
+  bool not_modified = false;
+  if (const std::string *inm = req.find("If-None-Match")) {
+    not_modified = etagListMatches(*inm, etag, true);
+  } else if (const std::string *ims = req.find("If-Modified-Since")) {
+    time_t t = 0;
+    if (parseHttpDate(*ims, t))
+      not_modified = (st.st_mtime <= t);
+  }
+  if (not_modified) {
+    ::close(fd);
+    http::HttpResponse resp;
+    resp.keep_alive = keep_alive;
+    resp.head = "HTTP/1.1 304 Not Modified\r\n"
+                "ETag: " + etag + "\r\n"
+                "Last-Modified: " + last_modified + "\r\n"
+                "Cache-Control: public, max-age=31536000, immutable\r\n"
+                "Date: " + http::httpDate(std::time(nullptr)) + "\r\n" +
+                connectionHeader(keep_alive) +
+                "\r\n";
+    return resp;
+  }
 
   std::string range_header;
-  if (req.headers.count("Range")) {
-    range_header = req.headers.at("Range");
+  if (const std::string *rng = req.find("Range"))
+    range_header = *rng;
+
+  bool range_allowed = true;
+  if (!range_header.empty()) {
+    if (const std::string *if_range = req.find("If-Range")) {
+      std::string value = *if_range;
+      while (!value.empty() &&
+             (value.back() == ' ' || value.back() == '\t'))
+        value.pop_back();
+      if (!value.empty() &&
+          (value[0] == '"' ||
+           (value.size() > 2 && value[0] == 'W' && value[1] == '/'))) {
+        range_allowed = etagListMatches(value, etag, false);
+      } else {
+        time_t t = 0;
+        range_allowed = parseHttpDate(value, t) && (st.st_mtime == t);
+      }
+    }
   }
 
-  Range r = RangeParser::parse(range_header, file_size);
-  if (!range_header.empty() && !r.valid) {
-    const std::string range_not_satisfiable =
-        "HTTP/1.1 416 Range Not Satisfiable\r\n"
-        "Content-Range: bytes */" +
-        std::to_string(file_size) +
-        "\r\n"
-        "Connection: close\r\n"
-        "\r\n";
-    sendAll(client_fd, range_not_satisfiable);
-    return;
+  bool partial = false;
+  size_t start = 0;
+  size_t end = file_size == 0 ? 0 : file_size - 1;
+  size_t content_length = file_size;
+
+  if (!range_header.empty() && range_allowed) {
+    Range r = RangeParser::parse(range_header, file_size);
+    if (!r.valid) {
+      ::close(fd);
+      return errorResponse(
+          416, "Range Not Satisfiable",
+          "Content-Range: bytes */" + std::to_string(file_size) + "\r\n",
+          keep_alive);
+    }
+    start = r.start;
+    end = r.end;
+    content_length = end - start + 1;
+    partial = true;
   }
 
-  size_t start = r.valid ? r.start : 0;
-  size_t end = r.valid ? r.end : file_size - 1;
-
-  size_t content_length = end - start + 1;
-
-  std::string response =
-      std::string("HTTP/1.1 ") + (r.valid ? "206 Partial Content" : "200 OK") +
-      "\r\n"
-      "Content-Type: " +
-      getContentType(file_path) +
-      "\r\n"
-      "Content-Length: " +
-      std::to_string(content_length) +
-      "\r\n"
-      "Accept-Ranges: bytes\r\n"
-      "Connection: close\r\n";
-
-  if (r.valid) {
-    response += "Content-Range: bytes " + std::to_string(start) + "-" +
-                std::to_string(end) + "/" + std::to_string(file_size) + "\r\n";
+  if (content_length == 0) {
+    ::close(fd);
+    fd = -1;
   }
 
-  response += "\r\n";
+  std::string head;
+  head.reserve(512);
+  head += partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
+  head += "Content-Type: " + getContentType(file_path) + "\r\n";
+  head += "Content-Length: " + std::to_string(content_length) + "\r\n";
+  head += "Accept-Ranges: bytes\r\n";
+  head += "Cache-Control: public, max-age=31536000, immutable\r\n";
+  head += "ETag: " + etag + "\r\n";
+  head += "Last-Modified: " + last_modified + "\r\n";
+  head += "Date: " + http::httpDate(std::time(nullptr)) + "\r\n";
+  head += "X-Content-Type-Options: nosniff\r\n";
+  if (partial) {
+    head += "Content-Range: bytes " + std::to_string(start) + "-" +
+            std::to_string(end) + "/" + std::to_string(file_size) + "\r\n";
+  }
+  head += connectionHeader(keep_alive);
+  head += "\r\n";
 
-  if (!sendAll(client_fd, response) || req.method == "HEAD")
-    return;
-
-  FileStreamer::stream(client_fd, file_path, start, end);
+  http::HttpResponse resp;
+  resp.keep_alive = keep_alive;
+  resp.head = std::move(head);
+  if (head_only || fd < 0) {
+    if (fd >= 0)
+      ::close(fd);
+    return resp;
+  }
+  resp.file_fd = fd;
+  resp.file_offset = static_cast<off_t>(start);
+  resp.file_length = content_length;
+  return resp;
 }
 
 } // namespace streaming
